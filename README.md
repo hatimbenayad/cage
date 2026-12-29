@@ -1,5 +1,9 @@
 # cage
 
+[![CI](https://github.com/hatimbenayad/cage/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hatimbenayad/cage/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/hatimbenayad/cage?color=2563eb)](https://github.com/hatimbenayad/cage/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **Sub-10ms, zero-Docker native OS sandbox for coding agents and MCP servers.**
 
 Developers run autonomous coding agents (Claude Code, Codex, OpenCode) and untrusted `npx`/`uvx` MCP servers every day—exposing `~/.ssh`, `~/.aws`, `~/.gnupg`, `.env`, and shell secrets to prompt-injection exfiltration. Docker is too heavy and breaks local tooling.
@@ -24,6 +28,34 @@ cage --write ./src --net api.anthropic.com -- claude
 ---
 
 ## Quickstart
+
+### 1. Install Prebuilt Binary (No Rust Toolchain Needed)
+
+**macOS (Apple Silicon):**
+```sh
+curl -fsSL https://github.com/hatimbenayad/cage/releases/latest/download/cage-v0.1.0-aarch64-apple-darwin.tar.gz | tar -xz
+sudo mv cage /usr/local/bin/cage
+```
+
+**Linux (x86_64):**
+```sh
+curl -fsSL https://github.com/hatimbenayad/cage/releases/latest/download/cage-v0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar -xz
+sudo mv cage /usr/local/bin/cage
+```
+
+**Windows (PowerShell x64):**
+```powershell
+irm https://github.com/hatimbenayad/cage/releases/latest/download/cage-v0.1.0-x86_64-pc-windows-msvc.zip -OutFile cage.zip
+Expand-Archive cage.zip -DestinationPath "C:\Users\hatim\AppData\Local\cage" -Force
+```
+
+### OS Isolation Enforcement Matrix
+
+| Platform | Filesystem Sandbox | Network Egress Pinning | Process & Secret Isolation |
+| :--- | :--- | :--- | :--- |
+| **Linux** | Kernel Landlock LSM (read/write allowlist) | Landlock ABI v4+ NetPort pinned to local proxy | Env scrubbing + denied ~/.ssh, ~/.aws, .env* |
+| **macOS** | Kernel Seatbelt (sandbox-exec profile) | Seatbelt emote tcp "localhost:<port>" pinning | Env scrubbing + denied sensitive paths |
+| **Windows** | Restricted Token + Low Integrity Level | Local egress allowlist proxy (HTTP_PROXY/HTTPS_PROXY) | Win32 Job Objects (kill-on-close, UI/clipboard limits) + env scrubbing |
 
 ### Build from source
 
