@@ -76,6 +76,10 @@ pub struct RunArgs {
     #[arg(long = "audit")]
     pub audit: bool,
 
+    /// Append structured JSONL audit events (run start, egress allow/deny, exit) to a file
+    #[arg(long = "audit-log", value_name = "FILE")]
+    pub audit_log: Option<PathBuf>,
+
     /// Command and arguments to run inside the sandbox (preceded by `--`)
     #[arg(last = true, value_name = "CMD")]
     pub command: Vec<String>,

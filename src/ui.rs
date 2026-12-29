@@ -153,6 +153,14 @@ pub fn format_dry_run(
     if let Some(cfg) = &policy.config_source {
         out.push_str(&format!("  {} {}\n", theme.dim("config: "), cfg.display()));
     }
+    if let Some(log) = &policy.audit_log {
+        out.push_str(&format!(
+            "  {} {} {}\n",
+            theme.dim("audit:  "),
+            log.display(),
+            theme.dim("(tamper-protected)")
+        ));
+    }
     out.push_str(&format!(
         "  {} {}\n",
         theme.dim("cwd:    "),

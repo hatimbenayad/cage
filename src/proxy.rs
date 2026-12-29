@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::audit_log::AuditLogger;
 use crate::cli::NetPolicy;
 use crate::policy::Policy;
 use crate::ui;
@@ -43,22 +44,28 @@ struct ProxyRule {
     allow_private_ip: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EgressFilter {
     policy_label: String,
     rules: Vec<ProxyRule>,
     allow_localhost_bypass: bool,
     audit: bool,
+    audit_log: Option<Arc<AuditLogger>>,
 }
 
 impl EgressFilter {
-    pub fn from_net_policy(net: &NetPolicy, audit: bool) -> Self {
+    pub fn from_net_policy(
+        net: &NetPolicy,
+        audit: bool,
+        audit_log: Option<Arc<AuditLogger>>,
+    ) -> Self {
         match net {
             NetPolicy::None => Self {
                 policy_label: "none".to_string(),
                 rules: Vec::new(),
                 allow_localhost_bypass: false,
                 audit,
+                audit_log,
             },
             NetPolicy::Localhost => Self {
                 policy_label: "localhost".to_string(),
@@ -69,12 +76,14 @@ impl EgressFilter {
                 }],
                 allow_localhost_bypass: true,
                 audit,
+                audit_log,
             },
             NetPolicy::All => Self {
                 policy_label: "all".to_string(),
                 rules: Vec::new(),
                 allow_localhost_bypass: true,
                 audit,
+                audit_log,
             },
             NetPolicy::Hosts(hosts) => {
                 let mut rules = Vec::with_capacity(hosts.len());
@@ -92,6 +101,7 @@ impl EgressFilter {
                     rules,
                     allow_localhost_bypass,
                     audit,
+                    audit_log,
                 }
             }
         }
@@ -274,22 +284,33 @@ impl EgressProxy {
     }
 
     /// Starts the egress proxy if required by `policy` on the current OS.
-    pub fn start_if_needed(policy: &Policy) -> Result<Option<Self>> {
+    pub fn start_if_needed(
+        policy: &Policy,
+        audit_log: Option<Arc<AuditLogger>>,
+    ) -> Result<Option<Self>> {
         if !Self::should_start_for(&policy.net) {
             return Ok(None);
         }
-        Ok(Some(Self::start_for_net(&policy.net, policy.audit)?))
+        Ok(Some(Self::start_for_net(
+            &policy.net,
+            policy.audit,
+            audit_log,
+        )?))
     }
 
     /// Unconditionally binds a localhost egress proxy for `net`.
-    pub fn start_for_net(net: &NetPolicy, audit: bool) -> Result<Self> {
+    pub fn start_for_net(
+        net: &NetPolicy,
+        audit: bool,
+        audit_log: Option<Arc<AuditLogger>>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .context("failed to bind local egress allowlist proxy on 127.0.0.1:0")?;
         let addr = listener
             .local_addr()
             .context("failed to read local egress proxy address")?;
 
-        let filter = Arc::new(EgressFilter::from_net_policy(net, audit));
+        let filter = Arc::new(EgressFilter::from_net_policy(net, audit, audit_log));
         let allow_localhost_bypass = filter.allow_localhost_bypass;
         let shutdown = Arc::new(AtomicBool::new(false));
         let allowed_count = Arc::new(AtomicU64::new(0));
@@ -473,11 +494,21 @@ fn handle_connect(
             "network egress denied: {host}:{port} (policy: {})",
             filter.policy_label
         ));
+        if let Some(log) = &filter.audit_log {
+            log.log_egress_blocked(&host, port, "egress_denied", &filter.policy_label);
+        }
         let _ = send_forbidden(&mut client, &host, port);
         return;
     };
 
-    let upstream = match connect_checked(&host, port, allow_private_ip, blocked_count) {
+    let upstream = match connect_checked(
+        &host,
+        port,
+        allow_private_ip,
+        blocked_count,
+        filter.audit_log.as_deref(),
+        &filter.policy_label,
+    ) {
         Ok(s) => s,
         Err(ConnectFailure::BlockedIp) => {
             let _ = send_forbidden(&mut client, &host, port);
@@ -492,6 +523,9 @@ fn handle_connect(
     allowed_count.fetch_add(1, Ordering::Relaxed);
     if filter.audit {
         ui::emit_audit(&format!("network egress allowed: {host}:{port} (CONNECT)"));
+    }
+    if let Some(log) = &filter.audit_log {
+        log.log_egress_allowed(&host, port, "CONNECT");
     }
 
     if client
@@ -532,11 +566,21 @@ fn handle_plain_http(
             "network egress denied: {host}:{port} (policy: {})",
             filter.policy_label
         ));
+        if let Some(log) = &filter.audit_log {
+            log.log_egress_blocked(&host, port, "egress_denied", &filter.policy_label);
+        }
         let _ = send_forbidden(&mut client, &host, port);
         return;
     };
 
-    let mut upstream = match connect_checked(&host, port, allow_private_ip, blocked_count) {
+    let mut upstream = match connect_checked(
+        &host,
+        port,
+        allow_private_ip,
+        blocked_count,
+        filter.audit_log.as_deref(),
+        &filter.policy_label,
+    ) {
         Ok(s) => s,
         Err(ConnectFailure::BlockedIp) => {
             let _ = send_forbidden(&mut client, &host, port);
@@ -551,6 +595,9 @@ fn handle_plain_http(
     allowed_count.fetch_add(1, Ordering::Relaxed);
     if filter.audit {
         ui::emit_audit(&format!("network egress allowed: {host}:{port} ({method})"));
+    }
+    if let Some(log) = &filter.audit_log {
+        log.log_egress_allowed(&host, port, method);
     }
 
     let mut content_length: Option<u64> = None;
@@ -637,6 +684,8 @@ fn connect_checked(
     port: u16,
     allow_private_ip: bool,
     blocked_count: &AtomicU64,
+    audit_log: Option<&AuditLogger>,
+    policy_label: &str,
 ) -> std::result::Result<TcpStream, ConnectFailure> {
     let resolved: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
@@ -657,6 +706,9 @@ fn connect_checked(
                 "DNS rebinding / restricted IP blocked: {host}:{port} -> {}",
                 addr.ip()
             ));
+            if let Some(log) = audit_log {
+                log.log_egress_blocked(host, port, "dns_rebinding", policy_label);
+            }
             return Err(ConnectFailure::BlockedIp);
         }
         safe_addrs.push(*addr);
@@ -816,7 +868,7 @@ mod tests {
             "*.openai.com".to_string(),
             "127.0.0.1:18443".to_string(),
         ]);
-        let filter = EgressFilter::from_net_policy(&policy, false);
+        let filter = EgressFilter::from_net_policy(&policy, false, None);
 
         // Exact match allows 443 and 80, blocks SSH/DB ports.
         assert_eq!(filter.check("api.anthropic.com", 443), Some(false));
@@ -865,7 +917,7 @@ mod tests {
         });
 
         let net = NetPolicy::Hosts(vec![format!("127.0.0.1:{upstream_port}")]);
-        let mut proxy = EgressProxy::start_for_net(&net, false).unwrap();
+        let mut proxy = EgressProxy::start_for_net(&net, false, None).unwrap();
         let proxy_addr = format!("127.0.0.1:{}", proxy.port());
 
         // 1. Disallowed host via CONNECT returns 403 Forbidden.
