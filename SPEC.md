@@ -52,6 +52,7 @@ cage [OPTIONS] -- <COMMAND> [ARGS...]
 | `--config <FILE>` | No | — | Load declarative policy from a `cage.toml` file. |
 | `--dry-run` | No | `false` | Print resolved OS sandbox policy (paths, env scrubbing, network rules, backend enforcement) to `stderr` without spawning the command. |
 | `--audit` | No | `false` | Emit resolved policy summary, spawn latency, total duration, and exit status / violation hints to `stderr`. |
+| `--audit-log <FILE>` | No | — | Append tamper-protected structured JSONL audit events (`run_start`, `egress_allowed`, `egress_blocked`, `grant_blocked`, `run_end`) to `<FILE>`. The log file is auto-added to `deny_paths` so the sandboxed child cannot tamper with it. |
 
 ### 2.2 Subcommands
 - `cage init [--force]`

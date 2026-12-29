@@ -91,6 +91,7 @@ cage doctor
 | `--config <FILE>` | Load declarative policy from a `cage.toml` file. |
 | `--dry-run` | Print resolved OS policy to `stderr` without executing the command. |
 | `--audit` | Log policy summary, sandbox setup latency, and exit status to `stderr`. |
+| `--audit-log <FILE>` | Append tamper-protected structured JSONL audit events (`run_start`, `egress_allowed`, `egress_blocked`, `run_end`) to `<FILE>`. |
 
 ### Built-in Presets
 

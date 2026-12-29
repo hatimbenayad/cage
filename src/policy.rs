@@ -44,6 +44,14 @@ pub struct CageConfig {
     pub env: EnvConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    #[serde(default)]
+    pub audit: AuditConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    pub log: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -99,6 +107,7 @@ pub struct Policy {
     pub pass_env: Vec<String>,
     pub max_processes: u32,
     pub audit: bool,
+    pub audit_log: Option<PathBuf>,
 }
 
 impl Policy {
@@ -148,6 +157,7 @@ impl Policy {
         let mut net = NetPolicy::None;
         let mut allow_env = false;
         let mut max_processes: u32 = 64;
+        let mut audit_log: Option<PathBuf> = None;
         let mut preset_name: Option<String> = None;
         let mut preset_description: Option<String> = None;
 
@@ -201,6 +211,9 @@ impl Policy {
                 }
                 max_processes = mp;
             }
+            if let Some(log_path) = &cfg.audit.log {
+                audit_log = Some(resolve_path(log_path, &config_base_dir, home));
+            }
         }
 
         // 3. Apply explicit CLI flags (highest precedence).
@@ -224,6 +237,9 @@ impl Policy {
                 pass_env_set.insert(var.trim().to_string());
             }
         }
+        if let Some(cli_log) = &args.audit_log {
+            audit_log = Some(resolve_path(cli_log, &cwd, home));
+        }
 
         // Default filesystem grant: if no read/write paths were specified anywhere,
         // default to `--write <cwd>` per specification.
@@ -234,6 +250,11 @@ impl Policy {
         // Always merge built-in sensitive paths into the denylist.
         for sensitive in builtin_sensitive_paths(home) {
             deny_set.insert(resolve_path(&sensitive, &cwd, home));
+        }
+
+        // Protect the audit log file from tampering by the sandboxed child process.
+        if let Some(log_path) = &audit_log {
+            deny_set.insert(log_path.clone());
         }
 
         // Discover `.env*` files inside allowed paths unless `--allow-env` is active.
@@ -276,6 +297,7 @@ impl Policy {
             pass_env: pass_env_set.into_iter().collect(),
             max_processes,
             audit: args.audit,
+            audit_log,
         })
     }
 
@@ -542,6 +564,10 @@ pass = []
 [limits]
 # Maximum active child processes (enforced via Windows Job Objects / OS limits)
 max_processes = 32
+
+[audit]
+# Optional tamper-protected JSONL audit trail (auto-denied to the sandboxed child):
+# log = "./cage-audit.jsonl"
 "#;
 
 /// Creates `cage.toml` in `cwd`. Refuses to overwrite unless `force` is true.

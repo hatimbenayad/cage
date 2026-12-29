@@ -1,3 +1,4 @@
+mod audit_log;
 mod cli;
 mod doctor;
 mod env_scrub;
@@ -8,6 +9,7 @@ mod sandbox;
 mod ui;
 
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{CommandFactory, Parser};
@@ -84,11 +86,25 @@ fn run_sandboxed(args: cli::RunArgs) -> ExitCode {
         return ExitCode::from(126);
     }
 
+    let audit_logger = match &policy.audit_log {
+        Some(path) if !args.dry_run => match audit_log::AuditLogger::open(path) {
+            Ok(logger) => Some(Arc::new(logger)),
+            Err(err) => {
+                ui::emit_blocked(&format!("failed to open audit log: {err:#}"));
+                return ExitCode::from(1);
+            }
+        },
+        _ => None,
+    };
+
     for rejected in &policy.blocked_grants {
         ui::emit_blocked(&format!(
             "refused filesystem grant to sensitive/denied path '{}'",
             rejected.display()
         ));
+        if let Some(log) = &audit_logger {
+            log.log_grant_blocked(rejected);
+        }
     }
 
     let scrub = env_scrub::scrub_current_env(&policy.pass_env);
@@ -100,8 +116,22 @@ fn run_sandboxed(args: cli::RunArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if let Some(log) = &audit_logger {
+        log.log_run_start(
+            backend.name(),
+            policy.preset_name.as_deref(),
+            &policy.net.to_string(),
+            policy.write_paths.len(),
+            policy.read_paths.len(),
+            policy.deny_paths.len(),
+            &scrub.stripped,
+            &args.command,
+        );
+    }
+
     let mut child_env = scrub.kept.clone();
-    let mut egress_proxy = match proxy::EgressProxy::start_if_needed(&policy) {
+    let mut egress_proxy = match proxy::EgressProxy::start_if_needed(&policy, audit_logger.clone())
+    {
         Ok(p) => p,
         Err(err) => {
             ui::emit_blocked(&format!("failed to start egress allowlist proxy: {err:#}"));
@@ -144,8 +174,26 @@ fn run_sandboxed(args: cli::RunArgs) -> ExitCode {
             if let Some(violation) = &outcome.violation_hint {
                 ui::emit_blocked(violation);
             }
+            let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let setup_ms = outcome.sandbox_setup.as_secs_f64() * 1000.0;
+            let spawn_ms = outcome.spawn_overhead.as_secs_f64() * 1000.0;
+            let (egress_allowed, egress_blocked) = proxy_stats
+                .map(|st| (st.allowed, st.blocked))
+                .unwrap_or((0, 0));
+
+            if let Some(log) = &audit_logger {
+                log.log_run_end(
+                    outcome.exit_code,
+                    setup_ms,
+                    spawn_ms,
+                    total_ms,
+                    egress_allowed,
+                    egress_blocked,
+                    outcome.violation_hint.as_deref(),
+                );
+            }
+
             if policy.audit {
-                let total_ms = start.elapsed().as_secs_f64() * 1000.0;
                 let egress_note = match proxy_stats {
                     Some(st) => format!(
                         " egress_allowed={} egress_blocked={}",
@@ -155,11 +203,7 @@ fn run_sandboxed(args: cli::RunArgs) -> ExitCode {
                 };
                 ui::emit_audit(&format!(
                     "exit={} sandbox_setup={:.2}ms spawn={:.2}ms total={:.2}ms{}",
-                    outcome.exit_code,
-                    outcome.sandbox_setup.as_secs_f64() * 1000.0,
-                    outcome.spawn_overhead.as_secs_f64() * 1000.0,
-                    total_ms,
-                    egress_note,
+                    outcome.exit_code, setup_ms, spawn_ms, total_ms, egress_note,
                 ));
             }
             ExitCode::from(outcome.exit_code.clamp(0, 255) as u8)
