@@ -1,10 +1,130 @@
 # cage
 
-Zero-Docker native OS sandbox for coding agents and MCP servers (Landlock, Seatbelt, Windows Job Objects/AppContainer).
+**Sub-10ms, zero-Docker native OS sandbox for coding agents and MCP servers.**
 
-`cage` wraps autonomous coding agents (Claude Code, Codex, OpenCode) and untrusted `npx`/`uvx` MCP servers in sub-10ms native OS isolation with default-deny credential protection and clean `stderr` violation reporting.
+Developers run autonomous coding agents (Claude Code, Codex, OpenCode) and untrusted `npx`/`uvx` MCP servers every day—exposing `~/.ssh`, `~/.aws`, `~/.gnupg`, `.env`, and shell secrets to prompt-injection exfiltration. Docker is too heavy and breaks local tooling.
 
-> Status: MVP under active development on `develop`. See [`SPEC.md`](./SPEC.md) for the architecture specification.
+`cage` is a single native Rust binary that wraps any command in kernel-level OS isolation—**Linux Landlock LSM**, **macOS Seatbelt (`sandbox-exec`)**, and **Windows Job Objects + Restricted Tokens / Low Integrity Level**—with default-deny credential protection, automatic secret environment scrubbing, and `stdio`-safe `stderr` alerts.
+
+```sh
+cage --write ./src --net api.anthropic.com -- claude
+```
+
+---
+
+## Features
+
+- **Zero Containers, Native Speed:** Pure Rust single binary with ~1–2ms sandbox setup overhead. No Docker daemon, no VM, no `root`/`sudo`.
+- **Default-Deny Sensitive Paths:** Even when `--read .` or `--write .` is granted, `cage` always blocks `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config/gh`, `~/.npmrc`, and `.env*` files (opt-in via `--allow-env`).
+- **Automatic Secret Env Scrubbing:** Strips `AWS_*`, `STRIPE_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `SSH_AUTH_SOCK`, `*_SECRET`, `*_TOKEN`, `*_API_KEY`, `*_PASSWORD`, and more by default unless explicitly passed via `--pass-env <VAR>`.
+- **`stdio`-Safe MCP Isolation:** `stdout` is passed through untouched so JSON-RPC MCP streams are never corrupted. All policy, audit, and `[cage: BLOCKED]` alerts go strictly to `stderr` (respecting `NO_COLOR`).
+- **Ergonomic Presets & Declarative Config:** Built-in `--preset` profiles (`claude`, `codex`, `mcp-stdio`, `strict`) and `cage init` for versioned `cage.toml` policies.
+
+---
+
+## Quickstart
+
+### Build from source
+
+```sh
+cargo build --release
+```
+
+### Check host OS capabilities
+
+```sh
+cage doctor
+```
+
+### Wrap a coding agent
+
+```sh
+# Built-in preset (RW workspace, api.anthropic.com, ANTHROPIC_API_KEY passthrough, credentials denied)
+cage --preset claude -- claude
+
+# Explicit policy
+cage --write ./src --read ./docs --net api.anthropic.com --pass-env ANTHROPIC_API_KEY -- claude
+```
+
+### Wrap an untrusted `stdio` MCP server
+
+```sh
+# Read-only workspace, no network, all shell secrets scrubbed, pristine JSON-RPC stdout
+cage --preset mcp-stdio -- npx -y @modelcontextprotocol/server-filesystem .
+```
+
+### Inspect resolved policy before running (`--dry-run`)
+
+```sh
+cage --preset claude --dry-run -- claude
+```
+
+### Generate a declarative `cage.toml`
+
+```sh
+cage init
+cage --config ./cage.toml -- uvx mcp-server-git
+```
+
+> **Security note:** `cage` intentionally never auto-loads `./cage.toml` from the current directory without `--config`, preventing untrusted repositories from silently weakening your sandbox policy.
+
+---
+
+## CLI Reference
+
+```text
+cage [OPTIONS] -- <CMD> [ARGS...]
+cage init [--force]
+cage doctor
+```
+
+| Flag | Description |
+| --- | --- |
+| `--read <PATH>` | Grant read-only filesystem access (repeatable). |
+| `--write <PATH>` | Grant read+write filesystem access (repeatable; defaults to `.` if no `--read`/`--write` is set). |
+| `--deny <PATH>` | Explicitly block a path (repeatable; merged with built-in sensitive denylist). |
+| `--allow-env` | Opt-in to allow reading `.env*` files inside allowed paths. |
+| `--pass-env <VAR>` | Pass a specific sensitive environment variable through the env scrubber (repeatable). |
+| `--net <POLICY>` | Network policy: `none` (default), `localhost`, `all`, or comma-separated hosts (`api.anthropic.com,api.openai.com`). |
+| `--preset <NAME>` | Built-in profile: `claude`, `codex`, `mcp-stdio`, or `strict`. |
+| `--config <FILE>` | Load declarative policy from a `cage.toml` file. |
+| `--dry-run` | Print resolved OS policy to `stderr` without executing the command. |
+| `--audit` | Log policy summary, sandbox setup latency, and exit status to `stderr`. |
+
+### Built-in Presets
+
+| Preset | Filesystem | Network | Env Passthrough | Max Processes |
+| --- | --- | --- | --- | :---: |
+| `claude` | RW `.` + `~/.claude*` | `api.anthropic.com` | `ANTHROPIC_API_KEY` | 64 |
+| `codex` | RW `.` + `~/.codex` | `api.openai.com` | `OPENAI_API_KEY` | 64 |
+| `mcp-stdio` | RO `.` | `none` | *(none)* | 32 |
+| `strict` | RO `.` | `none` | *(none)* | 16 |
+
+---
+
+## Native OS Isolation Matrix
+
+| Platform | Backend | Filesystem & Privilege Enforcement | Process / Network Enforcement |
+| --- | --- | --- | --- |
+| **Linux** | `linux-landlock` | Landlock LSM (`ABI v1–v5`) in `pre_exec` + `PR_SET_NO_NEW_PRIVS` + automatic sibling directory decomposition to exclude nested `.env*` / `--deny` targets | Landlock `ABI v4+` TCP bind/connect blocking for `--net none`; graceful fallback warning on kernels `< 5.13` |
+| **macOS** | `macos-seatbelt` | Deterministic Seatbelt SBPL via `/usr/bin/sandbox-exec`: `(deny default)`, explicit subpath grants, last-match denylist & `.env*` regex overrides | `(deny network*)`, localhost loopback rules, or scoped outbound rules |
+| **Windows** | `windows-job-token` | `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` + **Low Mandatory Integrity Level (`S-1-16-4096`)** kernel No-Write-Up for read-only policies + `CREATE_UNICODE_ENVIRONMENT` scrubbing | Win32 Job Object (`KILL_ON_JOB_CLOSE`, `ACTIVE_PROCESS` cap, full `UILIMIT_*` clipboard/desktop/handle isolation) |
+
+See [`SPEC.md`](./SPEC.md) for full architecture details, security boundaries, and policy precedence rules.
+
+---
+
+## Development & GitFlow
+
+- `main`: reserved strictly for tagged releases.
+- `develop`: default integration branch.
+- Feature branches: branch from `develop` (`feat/<name>`) using [Conventional Commits](https://www.conventionalcommits.org/).
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
 
 ## License
 
