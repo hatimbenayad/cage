@@ -240,3 +240,59 @@ fn windows_strict_low_integrity_blocks_file_writes() {
         "Low Integrity Level must block writes to Medium-integrity directories"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn unix_sandbox_blocks_writes_and_dotenv_reads_under_strict_preset() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join(".env"), "TOP_SECRET_DOTENV=42").unwrap();
+    fs::write(tmp.path().join("public.txt"), "hello-public").unwrap();
+    let blocked_write = tmp.path().join("should_not_exist.txt");
+
+    // Allowed read succeeds.
+    let ok_read = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .args(["--preset", "strict", "--", "cat", "public.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        ok_read.status.success(),
+        "expected read of public.txt to succeed: stderr={}",
+        String::from_utf8_lossy(&ok_read.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_read.stdout), "hello-public");
+
+    // Reading .env is blocked by kernel sandbox (Landlock decomposition / Seatbelt regex).
+    let env_read = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .args(["--preset", "strict", "--", "cat", ".env"])
+        .output()
+        .unwrap();
+    assert!(
+        !env_read.status.success(),
+        "expected kernel sandbox to deny reading .env"
+    );
+    assert!(!String::from_utf8_lossy(&env_read.stdout).contains("TOP_SECRET_DOTENV"));
+
+    // Writing to read-only workspace is blocked by kernel sandbox.
+    let write_attempt = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .args([
+            "--preset",
+            "strict",
+            "--",
+            "sh",
+            "-c",
+            "echo pwned > should_not_exist.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !write_attempt.status.success(),
+        "expected kernel sandbox to deny write in strict read-only preset"
+    );
+    assert!(!blocked_write.exists());
+}

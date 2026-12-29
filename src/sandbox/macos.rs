@@ -59,21 +59,27 @@ pub fn compile_seatbelt_profile(policy: &Policy) -> String {
     sb.push_str(";; Minimal process & runtime essentials\n");
     sb.push_str("(allow process-exec)\n");
     sb.push_str("(allow process-fork)\n");
+    sb.push_str("(allow process-info* (target same-sandbox))\n");
     sb.push_str("(allow signal (target same-sandbox))\n");
     sb.push_str("(allow sysctl-read)\n");
     sb.push_str("(allow mach-lookup)\n");
-    sb.push_str("(allow file-read-metadata)\n\n");
+    sb.push_str("(allow file-read-metadata)\n");
+    sb.push_str("(allow file-map-executable)\n\n");
 
-    sb.push_str(";; System libraries, binaries, and POSIX device nodes\n");
+    sb.push_str(";; System libraries, binaries, dyld caches, and POSIX device nodes\n");
     sb.push_str("(allow file-read*\n");
     for sys_dir in [
         "/usr/lib",
         "/usr/bin",
         "/usr/sbin",
+        "/usr/share",
         "/bin",
         "/sbin",
         "/System/Library",
+        "/System/Cryptexes",
+        "/System/Volumes/Preboot/Cryptexes",
         "/Library/Frameworks",
+        "/Library/Apple",
         "/opt/homebrew",
         "/usr/local",
         "/private/var/db",
@@ -81,7 +87,11 @@ pub fn compile_seatbelt_profile(policy: &Policy) -> String {
     ] {
         sb.push_str(&format!("  (subpath \"{sys_dir}\")\n"));
     }
-    for dev in [
+    for literal in [
+        "/",
+        "/etc",
+        "/tmp",
+        "/var",
         "/dev/null",
         "/dev/zero",
         "/dev/urandom",
@@ -89,7 +99,7 @@ pub fn compile_seatbelt_profile(policy: &Policy) -> String {
         "/dev/tty",
         "/dev/dtracehelper",
     ] {
-        sb.push_str(&format!("  (literal \"{dev}\")\n"));
+        sb.push_str(&format!("  (literal \"{literal}\")\n"));
     }
     sb.push_str(")\n");
 
