@@ -256,11 +256,20 @@ impl SandboxBackend for WindowsSandboxBackend {
                     .to_string(),
             );
         }
-        if !matches!(policy.net, NetPolicy::All) {
-            lines.push(format!(
-                "Network policy '{}': Windows WFP/AppContainer firewall rules are not applied without elevation; use strict credentials + env scrubbing",
-                policy.net
-            ));
+        match &policy.net {
+            NetPolicy::All => {}
+            NetPolicy::None => lines.push(
+                "Network policy 'none': in-process deny-all HTTP(S) sinkhole proxy blocks proxied egress with real-time alerts (raw socket firewalling requires WFP/AppContainer)"
+                    .to_string(),
+            ),
+            NetPolicy::Localhost => lines.push(
+                "Network policy 'localhost': in-process egress proxy permits loopback only and blocks remote HTTP(S) hosts"
+                    .to_string(),
+            ),
+            NetPolicy::Hosts(hosts) => lines.push(format!(
+                "Network allowlist [{}]: in-process localhost HTTP/HTTPS CONNECT proxy enforces host/port rules + DNS rebinding protection",
+                hosts.join(", ")
+            )),
         }
 
         lines
@@ -271,6 +280,7 @@ impl SandboxBackend for WindowsSandboxBackend {
         policy: &Policy,
         command: &[String],
         scrubbed_env: &[(String, String)],
+        _proxy_port: Option<u16>,
     ) -> Result<ExecutionOutcome> {
         if command.is_empty() {
             bail!("empty command");

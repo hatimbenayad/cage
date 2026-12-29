@@ -3,6 +3,7 @@ mod doctor;
 mod env_scrub;
 mod policy;
 mod presets;
+mod proxy;
 mod sandbox;
 mod ui;
 
@@ -99,11 +100,29 @@ fn run_sandboxed(args: cli::RunArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let mut child_env = scrub.kept.clone();
+    let mut egress_proxy = match proxy::EgressProxy::start_if_needed(&policy) {
+        Ok(p) => p,
+        Err(err) => {
+            ui::emit_blocked(&format!("failed to start egress allowlist proxy: {err:#}"));
+            return ExitCode::from(126);
+        }
+    };
+    let proxy_port = egress_proxy.as_ref().map(|p| {
+        p.inject_env(&mut child_env);
+        p.port()
+    });
+
     if policy.audit {
+        let proxy_note = match proxy_port {
+            Some(port) => format!(" proxy=127.0.0.1:{port}"),
+            None => String::new(),
+        };
         ui::emit_audit(&format!(
-            "backend={} net={} rw={} ro={} deny={} env_stripped={} cmd={}",
+            "backend={} net={}{} rw={} ro={} deny={} env_stripped={} cmd={}",
             backend.name(),
             policy.net,
+            proxy_note,
             policy.write_paths.len(),
             policy.read_paths.len(),
             policy.deny_paths.len(),
@@ -112,8 +131,13 @@ fn run_sandboxed(args: cli::RunArgs) -> ExitCode {
         ));
     }
 
-    match backend.run(&policy, &args.command, &scrub.kept) {
+    match backend.run(&policy, &args.command, &child_env, proxy_port) {
         Ok(outcome) => {
+            let proxy_stats = egress_proxy.as_mut().map(|p| {
+                p.shutdown();
+                p.stats()
+            });
+
             for warning in &outcome.warnings {
                 ui::emit_warn(warning);
             }
@@ -122,17 +146,28 @@ fn run_sandboxed(args: cli::RunArgs) -> ExitCode {
             }
             if policy.audit {
                 let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let egress_note = match proxy_stats {
+                    Some(st) => format!(
+                        " egress_allowed={} egress_blocked={}",
+                        st.allowed, st.blocked
+                    ),
+                    None => String::new(),
+                };
                 ui::emit_audit(&format!(
-                    "exit={} sandbox_setup={:.2}ms spawn={:.2}ms total={:.2}ms",
+                    "exit={} sandbox_setup={:.2}ms spawn={:.2}ms total={:.2}ms{}",
                     outcome.exit_code,
                     outcome.sandbox_setup.as_secs_f64() * 1000.0,
                     outcome.spawn_overhead.as_secs_f64() * 1000.0,
                     total_ms,
+                    egress_note,
                 ));
             }
             ExitCode::from(outcome.exit_code.clamp(0, 255) as u8)
         }
         Err(err) => {
+            if let Some(p) = egress_proxy.as_mut() {
+                p.shutdown();
+            }
             ui::emit_blocked(&format!("failed to launch sandboxed command: {err:#}"));
             ExitCode::from(126)
         }

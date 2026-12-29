@@ -189,10 +189,24 @@ fn is_valid_host_spec(host: &str) -> bool {
             return false;
         }
     }
-    if name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+    // Support scoped wildcard subdomains like `*.anthropic.com`, rejecting bare `*` or `*.com`.
+    let domain = if let Some(rest) = name.strip_prefix("*.") {
+        if !rest.contains('.') {
+            return false;
+        }
+        rest
+    } else {
+        name
+    };
+    if domain.is_empty()
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
         return false;
     }
-    name.bytes()
+    domain
+        .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
@@ -261,6 +275,12 @@ mod tests {
             "api.anthropic.com:443".parse::<NetPolicy>().unwrap(),
             NetPolicy::Hosts(vec!["api.anthropic.com:443".to_string()])
         );
+        assert_eq!(
+            "*.anthropic.com".parse::<NetPolicy>().unwrap(),
+            NetPolicy::Hosts(vec!["*.anthropic.com".to_string()])
+        );
+        assert!("*".parse::<NetPolicy>().is_err());
+        assert!("*.com".parse::<NetPolicy>().is_err());
         assert!("bad host!".parse::<NetPolicy>().is_err());
         assert!("host\"quote".parse::<NetPolicy>().is_err());
     }
