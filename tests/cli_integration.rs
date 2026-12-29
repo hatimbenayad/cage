@@ -1,0 +1,242 @@
+use std::fs;
+use std::process::Command;
+
+use tempfile::TempDir;
+
+fn cage_bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_cage"))
+}
+
+#[test]
+fn dry_run_writes_only_to_stderr_and_never_leaks_secret_values() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join(".env"), "DB_PASS=topsecret").unwrap();
+
+    let out = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .env("AWS_SECRET_ACCESS_KEY", "SUPER_SECRET_AWS_VAL_999")
+        .env("GITHUB_TOKEN", "ghp_SUPER_SECRET_GH_999")
+        .args([
+            "--preset",
+            "claude",
+            "--dry-run",
+            "--",
+            "claude",
+            "--version",
+        ])
+        .output()
+        .expect("failed to execute cage");
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "dry-run must NEVER write to stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("[cage: POLICY] dry-run"));
+    assert!(stderr.contains("api.anthropic.com"));
+    assert!(stderr.contains(".env*: denied"));
+    assert!(stderr.contains("AWS_SECRET_ACCESS_KEY"));
+    assert!(stderr.contains("GITHUB_TOKEN"));
+    // Secret VALUES must never appear in dry-run output.
+    assert!(!stderr.contains("SUPER_SECRET_AWS_VAL_999"));
+    assert!(!stderr.contains("ghp_SUPER_SECRET_GH_999"));
+}
+
+#[test]
+fn init_generates_parseable_config_and_guards_overwrite() {
+    let tmp = TempDir::new().unwrap();
+
+    let first = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+    let cfg = tmp.path().join("cage.toml");
+    assert!(cfg.is_file());
+
+    // Generated cage.toml must parse cleanly with `--config`.
+    let dry = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .args(["--config", "cage.toml", "--dry-run", "--", "node", "-v"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "generated cage.toml failed to parse: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dry.stderr).contains("preset:  mcp-stdio"));
+
+    // Second init without --force must fail cleanly.
+    let second = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("[cage: BLOCKED]"));
+
+    // Init with --force succeeds.
+    let forced = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .args(["init", "--force"])
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+}
+
+#[test]
+fn doctor_runs_and_reports_capabilities() {
+    let out = cage_bin()
+        .env("NO_COLOR", "1")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "doctor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[cage doctor]"));
+    assert!(stdout.contains("Environment scrubbing"));
+}
+
+#[test]
+fn missing_command_exits_with_code_2() {
+    let out = cage_bin().env("NO_COLOR", "1").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("[cage: BLOCKED]"));
+}
+
+#[test]
+fn rejects_explicit_grant_inside_denied_path() {
+    let tmp = TempDir::new().unwrap();
+    let secret_dir = tmp.path().join("secrets");
+    fs::create_dir_all(&secret_dir).unwrap();
+
+    let out = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .args([
+            "--read",
+            "./secrets",
+            "--deny",
+            "./secrets",
+            "--dry-run",
+            "--",
+            "echo",
+            "hi",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("[cage: BLOCKED] refused filesystem grant"));
+}
+
+#[test]
+fn audit_keeps_jsonrpc_stdout_pristine_and_scrubs_secrets_live() {
+    let tmp = TempDir::new().unwrap();
+
+    #[cfg(target_os = "windows")]
+    let child_cmd = [
+        "cmd",
+        "/c",
+        "echo jsonrpc=2.0 aws=%AWS_SECRET_ACCESS_KEY% ant=%ANTHROPIC_API_KEY%",
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let child_cmd = [
+        "sh",
+        "-c",
+        r#"printf 'jsonrpc=2.0 aws=%s ant=%s\n' "$AWS_SECRET_ACCESS_KEY" "$ANTHROPIC_API_KEY""#,
+    ];
+
+    let mut args = vec![
+        "--preset",
+        "mcp-stdio",
+        "--audit",
+        "--pass-env",
+        "ANTHROPIC_API_KEY",
+        "--",
+    ];
+    args.extend_from_slice(&child_cmd);
+
+    let out = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .env("AWS_SECRET_ACCESS_KEY", "aws-leaked-secret")
+        .env("ANTHROPIC_API_KEY", "ant-allowed-key")
+        .args(&args)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "child failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    // Stdout must contain ONLY the child's stream — never `[cage: AUDIT]`.
+    assert!(!stdout.contains("[cage:"));
+    assert!(
+        stdout.contains("jsonrpc=2.0"),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(!stdout.contains("aws-leaked-secret"));
+    assert!(
+        stdout.contains("ant-allowed-key"),
+        "unexpected stdout: {stdout}"
+    );
+
+    // Audit metadata goes strictly to stderr.
+    assert!(stderr.contains("[cage: AUDIT]"));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_strict_low_integrity_blocks_file_writes() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("blocked_by_low_il.txt");
+
+    let out = cage_bin()
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .args([
+            "--preset",
+            "strict",
+            "--",
+            "cmd",
+            "/c",
+            "echo pwned > blocked_by_low_il.txt",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        !out.status.success(),
+        "expected write under Low Integrity strict preset to fail"
+    );
+    assert!(
+        !target.exists(),
+        "Low Integrity Level must block writes to Medium-integrity directories"
+    );
+}
