@@ -197,8 +197,13 @@ pub fn format_dry_run(
         }
     ));
 
-    out.push_str(&format!("\n{}\n", theme.blue("Network")));
+    out.push_str(&format!("\n{}\n", theme.blue("Network & Limits")));
     out.push_str(&format!("  {} {}\n", theme.dim("policy:"), policy.net));
+    out.push_str(&format!(
+        "  {} {}\n",
+        theme.dim("procs: "),
+        policy.max_processes
+    ));
 
     out.push_str(&format!("\n{}\n", theme.blue("Environment Scrubbing")));
     out.push_str(&format!(

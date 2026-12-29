@@ -5,6 +5,7 @@ use crate::ui::Theme;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeStatus {
     Available,
+    #[allow(dead_code)]
     Partial,
     Unavailable,
 }
@@ -134,10 +135,15 @@ fn probe_linux() -> DoctorReport {
     }
 
     let mut checks = Vec::new();
-    let ready = if let Some((_abi, desc)) = highest_abi {
+    let ready = if let Some((abi, desc)) = highest_abi {
+        let status = if matches!(abi, ABI::V4 | ABI::V5) {
+            ProbeStatus::Available
+        } else {
+            ProbeStatus::Partial
+        };
         checks.push(ProbeCheck {
             name: "Landlock LSM".into(),
-            status: ProbeStatus::Available,
+            status,
             detail: format!("ABI {desc}"),
         });
         true
