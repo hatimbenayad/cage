@@ -113,19 +113,19 @@ pub trait SandboxBackend {
 ```
 
 ### 5.1 Linux (`src/sandbox/linux.rs`)
-- **Filesystem:** Applies Landlock LSM (`landlock` crate, probing ABI v1–v5) inside `CommandExt::pre_exec` after `fork()` and before `execvp()`, along with `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`.
-- **Nested Denylist Decomposition:** Because Landlock is allow-list only, when a denied path (such as `.env` or `--deny ./secrets`) lives inside an allowed parent directory, `cage` recursively decomposes that directory into allowed sibling entries while omitting the denied targets.
-- **Essential Runtime Paths:** Grants read-only access to minimal system runtime paths (`/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`, `/etc/ld.so.cache`, `/etc/ld.so.conf`, `/etc/alternatives`, `/etc/ssl`, `/etc/ca-certificates`, `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty`, `/proc/self`) so dynamically linked runtimes (`node`, `python`, `claude`) execute reliably while home credentials stay sealed.
-- **Network:** On Landlock ABI v4+, restricts TCP bind/connect rules (`AccessNet`) when `--net none`. Emits a clear `[cage: WARN]` when host-level allowlists or pre-ABI-v4 kernels require complementary network filtering.
-- **Graceful Fallback:** On kernels `<5.13` without Landlock support, emits an explicit `[cage: WARN]` diagnostic while still enforcing `PR_SET_NO_NEW_PRIVS` and env scrubbing.
+  - **Filesystem:** Applies Landlock LSM (`landlock` crate, probing ABI v1–v5) inside `CommandExt::pre_exec` after `fork()` and before `execvp()`, along with `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`.
+  - **Nested Denylist Decomposition:** Because Landlock is allow-list only, when a denied path (such as `.env` or `--deny ./secrets`) lives inside an allowed parent directory, `cage` recursively decomposes that directory into allowed sibling entries while omitting the denied targets.
+  - **Essential Runtime Paths:** Grants read-only access to minimal system runtime paths (`/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`, `/etc/ld.so.cache`, `/etc/ld.so.conf`, `/etc/alternatives`, `/etc/ssl`, `/etc/ca-certificates`, `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty`, `/proc/self`) so dynamically linked runtimes (`node`, `python`, `claude`) execute reliably while home credentials stay sealed.
+  - **Network & Proxy-Pinning:** On Landlock ABI v4+, blocks all TCP bind/connect for `--net none`; for `--net host1,host2`, starts the in-process egress allowlist proxy on `127.0.0.1:<port>` and pins `AccessNet::ConnectTcp` strictly to `<port>` via `NetPort` so direct TCP bypass attempts (e.g. `:443`, `:80`, `:22`) are kernel-denied.
+  - **Graceful Fallback:** On kernels `<5.13` without Landlock support, emits an explicit `[cage: WARN]` diagnostic while still enforcing `PR_SET_NO_NEW_PRIVS`, env scrubbing, and the egress allowlist proxy.
 
 ### 5.2 macOS (`src/sandbox/macos.rs`)
 - **Seatbelt SBPL Compiler:** Deterministically compiles `Policy` into an Apple Seatbelt `(version 1)` profile:
   - Starts with `(deny default)`.
-  - Grants minimal process execution, `sysctl-read`, and system library/framework reads (`/usr/lib`, `/System/Library`, `/Library/Frameworks`, `/dev/null`, `/dev/urandom`, `/dev/tty`, etc.).
+  - Grants minimal process execution, `process-info* (target same-sandbox)`, `sysctl-read`, `mach-lookup`, `file-map-executable`, and system library/dyld/Cryptex reads (`/usr/lib`, `/System/Library`, `/System/Cryptexes`, `/System/Volumes/Preboot/Cryptexes`, `/Library/Frameworks`, `/dev/null`, `/dev/urandom`, `/dev/tty`, etc.).
   - Emits `(allow file-read* (subpath "..."))` for read/write paths and `(allow file-write* (subpath "..."))` for write paths.
   - Emits `(deny file-read* file-write* (subpath "..."))` for every denied path **after** allow rules (Seatbelt last-match precedence), plus `(deny file-read* file-write* (regex #"(^|.*/)\.env(\..*)?$"))` unless `--allow-env` is enabled.
-  - Network rules: `(deny network*)` for `--net none`; localhost-only rules for `--net localhost`; `(allow network*)` for `--net all`; explicit DNS/TLS guidance + scoped rules for host allowlists.
+  - **Network & Kernel Proxy-Pinning:** `(deny network*)` for `--net none`; loopback-only rules for `--net localhost`; `(allow network*)` for `--net all`; for `--net host1,host2`, compiles `(deny network*)` + `(allow network-outbound (remote tcp "localhost:<proxy_port>"))`, forcing all outbound traffic (and preventing raw DNS exfiltration) through `cage`'s in-process allowlist proxy.
 - **Execution:** Writes the profile to a secure unique temp file, executes `/usr/bin/sandbox-exec -f <profile> -- <cmd> <args...>`, and removes the temp file upon exit.
 
 ### 5.3 Windows (`src/sandbox/windows.rs`)
@@ -135,10 +135,17 @@ pub trait SandboxBackend {
   - `JOBOBJECT_BASIC_UI_RESTRICTIONS` (blocks clipboard read/write, global atoms, desktop switching, display settings, and cross-window handle hijacking).
 - **Restricted Token & Low Mandatory Integrity Level:**
   - Derives a restricted token via `CreateRestrictedToken(..., DISABLE_MAX_PRIVILEGE, ...)` from the current process token (works without administrator elevation).
-  - Sets Mandatory Integrity Level to **Low** (`S-1-16-4096`) via `SetTokenInformation(TokenIntegrityLevel)` — enforced by the Windows kernel (No-Write-Up) to block writes to Medium/High integrity user profiles (`%USERPROFILE%\.ssh`, `%USERPROFILE%\.aws`, `%SystemRoot%`, `HKCU`/`HKLM`) and UIPI isolation against Medium/High processes.
+  - Sets Mandatory Integrity Level to **Low** (`S-1-16-4096`) via `SetTokenInformation(TokenIntegrityLevel)` for read-only policies — enforced by the Windows kernel (No-Write-Up) to block writes to Medium/High integrity paths (`%USERPROFILE%\.ssh`, `%USERPROFILE%\.aws`, `%SystemRoot%`, `HKCU`/`HKLM`) and UIPI isolation against Medium/High processes.
   - Spawns child suspended via `CreateProcessAsUserW` (`CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT`), assigns to the Job Object before a single instruction runs, then calls `ResumeThread`.
   - Gracefully falls back with a crisp `[cage: WARN]` if token-restricted spawning is blocked by host policy while preserving Job Object confinement, working-directory confinement, and strict env scrubbing.
-- **Honest Capability Boundary:** Windows Low Integrity Level enforces kernel-level **No-Write-Up** without mutating host filesystem ACLs; full read-blocking of Medium-integrity user files requires AppContainer with per-directory ACL grants (probed in `cage doctor` and planned for a future opt-in `--win-appcontainer` flag). `cage --dry-run` and `cage doctor` surface this transparently.
+- **Network Egress Proxy:** For `--net none`, `--net localhost`, and `--net host1,host2`, runs `cage`'s in-process localhost proxy (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) to enforce host/port allowlists, block metadata/DNS-rebinding IPs, and emit real-time `[cage: BLOCKED]` alerts on `stderr`.
+- **Honest Capability Boundary:** Windows Low Integrity Level enforces kernel-level **No-Write-Up** without mutating host filesystem ACLs; full read-blocking of Medium-integrity user files and raw-socket firewalling require AppContainer / WFP with ACL grants (probed in `cage doctor`). `cage --dry-run` and `cage doctor` surface this transparently.
+
+### 5.4 In-Process Egress Allowlist Proxy (`src/proxy.rs`)
+- Pure `std::net` localhost-only HTTP/HTTPS `CONNECT` proxy bound to `127.0.0.1:0` (sub-millisecond startup, zero external dependencies, end-to-end TLS passthrough without MITM).
+- Supports exact host matching (`api.anthropic.com`), wildcard subdomains (`*.openai.com`), and optional `:port` pinning (defaults to ports `80`/`443` when unpinned to prevent CONNECT pivoting to SSH/DB ports).
+- Defends against DNS rebinding and cloud metadata exfiltration by rejecting resolved loopback (`127.0.0.0/8`, `::1`) and link-local (`169.254.0.0/16`, `fe80::/10`) IPs unless explicitly allowlisted.
+- Returns `403 Forbidden` (`X-Cage-Blocked: egress-denied`) and emits real-time `[cage: BLOCKED] network egress denied: <host>:<port>` alerts to `stderr` while keeping `stdout` untouched.
 
 ---
 
@@ -151,6 +158,7 @@ src/
 ├── policy.rs           # path canonicalization, denylist merging, cage.toml schema, init template
 ├── env_scrub.rs        # secret environment variable filter & passthrough logic
 ├── presets.rs          # built-in claude, codex, mcp-stdio, strict profiles
+├── proxy.rs            # in-process HTTP/HTTPS CONNECT egress allowlist proxy
 ├── doctor.rs           # OS capability probe across Linux, macOS, Windows
 ├── ui.rs               # NO_COLOR-aware monochrome/blue/gold stderr formatter
 └── sandbox/
