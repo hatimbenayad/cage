@@ -30,11 +30,14 @@ pub trait SandboxBackend {
     fn describe_enforcement(&self, policy: &Policy) -> Vec<String>;
 
     /// Spawn `command` inside the native OS sandbox with `scrubbed_env` and wait for exit.
+    /// When `proxy_port` is `Some(port)`, Linux (Landlock v4+) and macOS (Seatbelt) pin
+    /// outbound network traffic strictly to `127.0.0.1:<port>`.
     fn run(
         &self,
         policy: &Policy,
         command: &[String],
         scrubbed_env: &[(String, String)],
+        proxy_port: Option<u16>,
     ) -> Result<ExecutionOutcome>;
 }
 
@@ -76,6 +79,7 @@ impl SandboxBackend for UnsupportedBackend {
         _policy: &Policy,
         _command: &[String],
         _scrubbed_env: &[(String, String)],
+        _proxy_port: Option<u16>,
     ) -> Result<ExecutionOutcome> {
         anyhow::bail!(
             "unsupported operating system '{}': cage requires Linux, macOS, or Windows",

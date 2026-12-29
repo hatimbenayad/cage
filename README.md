@@ -17,6 +17,7 @@ cage --write ./src --net api.anthropic.com -- claude
 - **Zero Containers, Native Speed:** Pure Rust single binary with ~1–2ms sandbox setup overhead. No Docker daemon, no VM, no `root`/`sudo`.
 - **Default-Deny Sensitive Paths:** Even when `--read .` or `--write .` is granted, `cage` always blocks `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config/gh`, `~/.npmrc`, and `.env*` files (opt-in via `--allow-env`).
 - **Automatic Secret Env Scrubbing:** Strips `AWS_*`, `STRIPE_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `SSH_AUTH_SOCK`, `*_SECRET`, `*_TOKEN`, `*_API_KEY`, `*_PASSWORD`, and more by default unless explicitly passed via `--pass-env <VAR>`.
+- **Domain-Level Egress Allowlist Proxy & Kernel Proxy-Pinning:** For `--net api.anthropic.com,*.openai.com`, `cage` spins up an ephemeral localhost HTTP/HTTPS `CONNECT` proxy (end-to-end TLS passthrough, DNS rebinding / cloud metadata `169.254.169.254` defense, real-time `[cage: BLOCKED]` alerts), pinned at the kernel layer on Linux (Landlock ABI v4+ `NetPort`) and macOS (Seatbelt `remote tcp "localhost:<port>"`).
 - **`stdio`-Safe MCP Isolation:** `stdout` is passed through untouched so JSON-RPC MCP streams are never corrupted. All policy, audit, and `[cage: BLOCKED]` alerts go strictly to `stderr` (respecting `NO_COLOR`).
 - **Ergonomic Presets & Declarative Config:** Built-in `--preset` profiles (`claude`, `codex`, `mcp-stdio`, `strict`) and `cage init` for versioned `cage.toml` policies.
 
@@ -106,9 +107,9 @@ cage doctor
 
 | Platform | Backend | Filesystem & Privilege Enforcement | Process / Network Enforcement |
 | --- | --- | --- | --- |
-| **Linux** | `linux-landlock` | Landlock LSM (`ABI v1–v5`) in `pre_exec` + `PR_SET_NO_NEW_PRIVS` + automatic sibling directory decomposition to exclude nested `.env*` / `--deny` targets | Landlock `ABI v4+` TCP bind/connect blocking for `--net none`; graceful fallback warning on kernels `< 5.13` |
-| **macOS** | `macos-seatbelt` | Deterministic Seatbelt SBPL via `/usr/bin/sandbox-exec`: `(deny default)`, explicit subpath grants, last-match denylist & `.env*` regex overrides | `(deny network*)`, localhost loopback rules, or scoped outbound rules |
-| **Windows** | `windows-job-token` | `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` + **Low Mandatory Integrity Level (`S-1-16-4096`)** kernel No-Write-Up for read-only policies + `CREATE_UNICODE_ENVIRONMENT` scrubbing | Win32 Job Object (`KILL_ON_JOB_CLOSE`, `ACTIVE_PROCESS` cap, full `UILIMIT_*` clipboard/desktop/handle isolation) |
+| **Linux** | `linux-landlock` | Landlock LSM (`ABI v1–v5`) in `pre_exec` + `PR_SET_NO_NEW_PRIVS` + automatic sibling directory decomposition to exclude nested `.env*` / `--deny` targets | Landlock `ABI v4+` blocks all TCP (`--net none`) or pins outbound TCP strictly to `cage`'s in-process egress allowlist proxy port (`--net host1,host2`) |
+| **macOS** | `macos-seatbelt` | Deterministic Seatbelt SBPL via `/usr/bin/sandbox-exec`: `(deny default)`, explicit subpath grants, last-match denylist & `.env*` regex overrides | `(deny network*)`, localhost loopback rules, or kernel proxy-pinning `(remote tcp "localhost:<proxy_port>")` forcing all egress through `cage`'s allowlist proxy |
+| **Windows** | `windows-job-token` | `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` + **Low Mandatory Integrity Level (`S-1-16-4096`)** kernel No-Write-Up for read-only policies + `CREATE_UNICODE_ENVIRONMENT` scrubbing | Win32 Job Object (`KILL_ON_JOB_CLOSE`, `ACTIVE_PROCESS` cap, full `UILIMIT_*` clipboard/desktop/handle isolation) + in-process HTTP/HTTPS egress allowlist & sinkhole proxy |
 
 See [`SPEC.md`](./SPEC.md) for full architecture details, security boundaries, and policy precedence rules.
 

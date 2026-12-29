@@ -50,7 +50,7 @@ fn sbpl_path_matcher(path: &Path) -> String {
 /// 3. Explicit user `read_paths` and `write_paths`
 /// 4. Network policy (`none` | `localhost` | `all` | host allowlist)
 /// 5. Explicit `deny_paths` and `.env*` regex overrides LAST so deny always wins.
-pub fn compile_seatbelt_profile(policy: &Policy) -> String {
+pub fn compile_seatbelt_profile(policy: &Policy, proxy_port: Option<u16>) -> String {
     let mut sb = String::with_capacity(2048);
 
     sb.push_str("(version 1)\n");
@@ -144,9 +144,15 @@ pub fn compile_seatbelt_profile(policy: &Policy) -> String {
         NetPolicy::Hosts(hosts) => {
             sb.push_str(&format!(";; Host allowlist: {}\n", hosts.join(", ")));
             sb.push_str("(deny network*)\n");
-            sb.push_str("(allow network-outbound (remote unix-socket))\n");
-            sb.push_str("(allow network-outbound (remote udp \"*:53\"))\n");
-            sb.push_str("(allow network-outbound (remote tcp \"*:443\"))\n\n");
+            if let Some(port) = proxy_port {
+                sb.push_str(&format!(
+                    "(allow network-outbound (remote tcp \"localhost:{port}\"))\n\n"
+                ));
+            } else {
+                sb.push_str("(allow network-outbound (remote unix-socket))\n");
+                sb.push_str("(allow network-outbound (remote udp \"*:53\"))\n");
+                sb.push_str("(allow network-outbound (remote tcp \"*:443\"))\n\n");
+            }
         }
     }
 
@@ -191,7 +197,7 @@ pub fn describe_macos_enforcement(policy: &Policy) -> Vec<String> {
         }
         NetPolicy::All => lines.push("SBPL `(allow network*)` permits network access".to_string()),
         NetPolicy::Hosts(hosts) => lines.push(format!(
-            "SBPL restricts network to DNS/HTTPS for [{}] (full SNI filtering requires an egress proxy)",
+            "In-process egress allowlist proxy for [{}] + Seatbelt kernel proxy-pinning `(deny network*)` + `(allow network-outbound (remote tcp \"localhost:<proxy_port>\"))`",
             hosts.join(", ")
         )),
     }
@@ -226,6 +232,7 @@ impl SandboxBackend for MacosSeatbeltBackend {
         policy: &Policy,
         command: &[String],
         scrubbed_env: &[(String, String)],
+        proxy_port: Option<u16>,
     ) -> Result<ExecutionOutcome> {
         if command.is_empty() {
             bail!("empty command");
@@ -237,15 +244,9 @@ impl SandboxBackend for MacosSeatbeltBackend {
         }
 
         let spawn_start = Instant::now();
-        let mut warnings = Vec::new();
-        if let NetPolicy::Hosts(hosts) = &policy.net {
-            warnings.push(format!(
-                "Seatbelt enforces outbound DNS/443 rules for --net {}; full domain SNI filtering requires an egress proxy",
-                hosts.join(",")
-            ));
-        }
+        let warnings = Vec::new();
 
-        let profile_text = compile_seatbelt_profile(policy);
+        let profile_text = compile_seatbelt_profile(policy, proxy_port);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -325,7 +326,7 @@ mod tests {
         };
 
         let policy = Policy::resolve(&args, &cwd, Some(&home)).unwrap();
-        let profile = compile_seatbelt_profile(&policy);
+        let profile = compile_seatbelt_profile(&policy, None);
 
         assert!(profile.starts_with("(version 1)\n(deny default)"));
         assert!(profile.contains("(deny network*)"));
@@ -353,9 +354,25 @@ mod tests {
             ..RunArgs::default()
         };
         let policy = Policy::resolve(&args, &cwd, None).unwrap();
-        let profile = compile_seatbelt_profile(&policy);
+        let profile = compile_seatbelt_profile(&policy, None);
 
         assert!(!profile.contains(r#"\.env(\..*)?$"#));
         assert!(profile.contains(r#"(allow network-outbound (remote ip "localhost:*"))"#));
+    }
+
+    #[test]
+    fn pins_host_allowlist_strictly_to_local_egress_proxy_port() {
+        let cwd = PathBuf::from("/tmp/cage-project");
+        let args = RunArgs {
+            net: Some(NetPolicy::Hosts(vec!["api.anthropic.com".to_string()])),
+            ..RunArgs::default()
+        };
+        let policy = Policy::resolve(&args, &cwd, None).unwrap();
+        let profile = compile_seatbelt_profile(&policy, Some(49152));
+
+        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains(r#"(allow network-outbound (remote tcp "localhost:49152"))"#));
+        assert!(!profile.contains(r#"(remote udp "*:53")"#));
+        assert!(!profile.contains(r#"(remote tcp "*:443")"#));
     }
 }

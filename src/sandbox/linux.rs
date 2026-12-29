@@ -147,7 +147,7 @@ pub fn describe_linux_enforcement(policy: &Policy) -> Vec<String> {
         }
         NetPolicy::Hosts(hosts) => {
             lines.push(format!(
-                "Network allowlist [{}]: Landlock filters by port; host-level DNS/SNI filtering requires an egress proxy",
+                "In-process egress allowlist proxy for [{}] + Landlock ABI v4+ NetPort pinning outbound TCP strictly to proxy port",
                 hosts.join(", ")
             ));
         }
@@ -173,9 +173,10 @@ impl SandboxBackend for LinuxLandlockBackend {
         policy: &Policy,
         command: &[String],
         scrubbed_env: &[(String, String)],
+        proxy_port: Option<u16>,
     ) -> Result<ExecutionOutcome> {
         use landlock::{
-            path_beneath_rules, Access, AccessFs, AccessNet, Ruleset, RulesetAttr,
+            path_beneath_rules, Access, AccessFs, AccessNet, NetPort, Ruleset, RulesetAttr,
             RulesetCreatedAttr, RulesetStatus, ABI,
         };
 
@@ -200,27 +201,53 @@ impl SandboxBackend for LinuxLandlockBackend {
                 .handle_access(AccessFs::from_all(abi))
                 .context("failed to configure Landlock filesystem access mask")?;
 
-            let block_tcp = matches!(policy.net, NetPolicy::None);
-            if block_tcp {
-                if matches!(abi, ABI::V4 | ABI::V5) {
-                    builder = builder
-                        .handle_access(AccessNet::from_all(abi))
-                        .context("failed to configure Landlock network access mask")?;
-                } else {
+            let has_net_abi = matches!(abi, ABI::V4 | ABI::V5);
+            let mut pin_proxy_port: Option<u16> = None;
+
+            match &policy.net {
+                NetPolicy::None => {
+                    if has_net_abi {
+                        builder = builder
+                            .handle_access(AccessNet::from_all(abi))
+                            .context("failed to configure Landlock network access mask")?;
+                    } else {
+                        warnings.push(
+                            "kernel Landlock ABI < v4 does not support TCP network filtering (--net none requires Linux >= 6.7 for kernel-level TCP blocking)".to_string(),
+                        );
+                    }
+                }
+                NetPolicy::Hosts(_) => {
+                    if let Some(port) = proxy_port {
+                        if has_net_abi {
+                            builder = builder
+                                .handle_access(AccessNet::from_all(abi))
+                                .context("failed to configure Landlock network proxy-pin mask")?;
+                            pin_proxy_port = Some(port);
+                        } else {
+                            warnings.push(
+                                "egress allowlist proxy is active via HTTP(S)_PROXY, but kernel Landlock ABI < v4 cannot pin raw TCP sockets to the proxy port (requires Linux >= 6.7)".to_string(),
+                            );
+                        }
+                    }
+                }
+                NetPolicy::Localhost => {
                     warnings.push(
-                        "kernel Landlock ABI < v4 does not support TCP network filtering (--net none requires Linux >= 6.7 for kernel-level TCP blocking)".to_string(),
+                        "Landlock does not natively distinguish loopback vs remote IPs for --net localhost".to_string(),
                     );
                 }
-            } else if matches!(policy.net, NetPolicy::Hosts(_) | NetPolicy::Localhost) {
-                warnings.push(format!(
-                    "Landlock does not natively filter by hostname/loopback for --net {}; use a local egress proxy for host-level network isolation",
-                    policy.net
-                ));
+                NetPolicy::All => {}
             }
 
             let mut created = builder
                 .create()
                 .context("failed to create Landlock ruleset")?;
+
+            // Pin outbound TCP strictly to cage's ephemeral localhost allowlist proxy port.
+            if let Some(port) = pin_proxy_port {
+                created = created
+                    .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
+                    .context("failed to add Landlock NetPort rule for egress proxy")?;
+            }
 
             // Essential read-only system runtime paths.
             let sys_ro: Vec<PathBuf> = LINUX_SYSTEM_RO_PATHS
