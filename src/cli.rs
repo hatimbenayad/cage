@@ -32,6 +32,37 @@ pub enum CageCommand {
     },
     /// Probe the host OS and report available native isolation primitives
     Doctor,
+    /// Wrap (or unwrap) stdio MCP servers in .mcp.json / .cursor/mcp.json / claude_desktop_config.json with cage
+    #[command(name = "wrap-mcp")]
+    WrapMcp {
+        /// Path to the MCP JSON config file (e.g. .mcp.json or .cursor/mcp.json)
+        #[arg(value_name = "CONFIG_JSON")]
+        config: PathBuf,
+
+        /// Sandbox preset applied to each wrapped stdio server (default: mcp-stdio)
+        #[arg(long, value_enum, default_value_t = Preset::McpStdio)]
+        preset: Preset,
+
+        /// Optional network policy override (none, localhost, all, or host allowlist)
+        #[arg(long)]
+        net: Option<NetPolicy>,
+
+        /// Opt-in to allow reading .env* files inside wrapped servers
+        #[arg(long = "allow-env")]
+        allow_env: bool,
+
+        /// Write changes back to CONFIG_JSON in place (without --write, prints preview only)
+        #[arg(long)]
+        write: bool,
+
+        /// Remove cage wrappers from CONFIG_JSON and restore original commands
+        #[arg(long)]
+        unwrap: bool,
+
+        /// Path or name of the cage binary to insert (default: "cage")
+        #[arg(long = "cage-bin", default_value = "cage")]
+        cage_bin: String,
+    },
 }
 
 #[derive(Debug, Args, Default, Clone)]

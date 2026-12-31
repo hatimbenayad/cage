@@ -7,6 +7,7 @@ mod presets;
 mod proxy;
 mod sandbox;
 mod ui;
+mod wrap_mcp;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -53,6 +54,65 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            }
+        }
+        Some(CageCommand::WrapMcp {
+            config,
+            preset,
+            net,
+            allow_env,
+            write,
+            unwrap,
+            cage_bin,
+        }) => {
+            let opts = wrap_mcp::WrapMcpOptions {
+                config_path: config.clone(),
+                preset,
+                net,
+                allow_env,
+                write,
+                unwrap,
+                cage_bin,
+            };
+            match wrap_mcp::run_wrap_mcp(&opts) {
+                Ok(summary) => {
+                    let theme = ui::Theme::for_stderr();
+                    let mode = if write { "updated" } else { "dry-run preview" };
+                    if unwrap {
+                        eprintln!(
+                            "{} {} {} (unwrapped={}, untouched={}, non-stdio={})",
+                            theme.blue("[cage wrap-mcp]"),
+                            mode,
+                            config.display(),
+                            summary.unwrapped.len(),
+                            summary.skipped_already.len(),
+                            summary.skipped_non_stdio.len(),
+                        );
+                    } else {
+                        eprintln!(
+                            "{} {} {} (wrapped={}, already-wrapped={}, non-stdio={})",
+                            theme.blue("[cage wrap-mcp]"),
+                            mode,
+                            config.display(),
+                            summary.wrapped.len(),
+                            summary.skipped_already.len(),
+                            summary.skipped_non_stdio.len(),
+                        );
+                    }
+                    if !write {
+                        print!("{}", summary.rendered_json);
+                        eprintln!(
+                            "{} pass `--write` to update '{}' in place",
+                            theme.blue("[cage wrap-mcp]"),
+                            config.display()
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    ui::emit_blocked(&format!("{err:#}"));
+                    ExitCode::from(1)
+                }
             }
         }
         None => run_sandboxed(cli.run),

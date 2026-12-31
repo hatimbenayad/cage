@@ -6,6 +6,8 @@
 
 **Sub-10ms, zero-Docker native OS sandbox for coding agents and MCP servers.**
 
+![cage live native OS sandbox blocking network exfiltration and wrapping .mcp.json](docs/demo.png)
+
 Developers run autonomous coding agents (Claude Code, Codex, OpenCode) and untrusted `npx`/`uvx` MCP servers every day—exposing `~/.ssh`, `~/.aws`, `~/.gnupg`, `.env`, and shell secrets to prompt-injection exfiltration. Docker is too heavy and breaks local tooling.
 
 `cage` is a single native Rust binary that wraps any command in kernel-level OS isolation—**Linux Landlock LSM**, **macOS Seatbelt (`sandbox-exec`)**, and **Windows Job Objects + Restricted Tokens / Low Integrity Level**—with default-deny credential protection, automatic secret environment scrubbing, and `stdio`-safe `stderr` alerts.
@@ -46,16 +48,36 @@ sudo mv cage /usr/local/bin/cage
 **Windows (PowerShell x64):**
 ```powershell
 irm https://github.com/hatimbenayad/cage/releases/latest/download/cage-v0.1.0-x86_64-pc-windows-msvc.zip -OutFile cage.zip
-Expand-Archive cage.zip -DestinationPath "C:\Users\hatim\AppData\Local\cage" -Force
+Expand-Archive cage.zip -DestinationPath "$env:LOCALAPPDATA\cage" -Force
 ```
 
-### OS Isolation Enforcement Matrix
+### OS Isolation & Adversarial Escape Verification Matrix
 
-| Platform | Filesystem Sandbox | Network Egress Pinning | Process & Secret Isolation |
-| :--- | :--- | :--- | :--- |
-| **Linux** | Kernel Landlock LSM (read/write allowlist) | Landlock ABI v4+ NetPort pinned to local proxy | Env scrubbing + denied ~/.ssh, ~/.aws, .env* |
-| **macOS** | Kernel Seatbelt (sandbox-exec profile) | Seatbelt emote tcp "localhost:<port>" pinning | Env scrubbing + denied sensitive paths |
-| **Windows** | Restricted Token + Low Integrity Level | Local egress allowlist proxy (HTTP_PROXY/HTTPS_PROXY) | Win32 Job Objects (kill-on-close, UI/clipboard limits) + env scrubbing |
+Verified continuously in CI across **Linux**, **macOS**, and **Windows** via [`tests/adversarial_escapes.rs`](tests/adversarial_escapes.rs):
+
+| Escape Vector Tested in CI | Linux (Landlock LSM) | macOS (Seatbelt SBPL) | Windows (Restricted Token + Job Object) |
+| :--- | :---: | :---: | :---: |
+| Secret env harvesting (`AWS_*`, `GITHUB_TOKEN`, `OPENAI_API_KEY`, `DATABASE_URL`, etc.) | ✅ Blocked & audited | ✅ Blocked & audited | ✅ Blocked & audited |
+| Read-only workspace write escape (`strict` / `mcp-stdio`) | ✅ Kernel denied | ✅ Kernel denied | ✅ Kernel Low-IL No-Write-Up |
+| Unauthorized outbound exfiltration (`POST` to unallowlisted domain) | ✅ Proxy 403 + NetPort pin | ✅ Proxy 403 + Seatbelt pin | ✅ Proxy 403 + real-time alert |
+| Tampering with `--audit-log` JSONL file from child | ✅ Blocked | ✅ Blocked | ✅ Blocked (Low IL) |
+| Reading outside files (`~/.ssh`), symlinks escaping workspace, & `.env*` | ✅ Kernel denied | ✅ Kernel denied | ⚠️ Policy denies grants/launch (read-blocking requires AppContainer) |
+| Process fork/descendant containment & cleanup on exit | ✅ `PR_SET_NO_NEW_PRIVS` | ✅ Same-sandbox signal | ✅ Win32 Job Object (`ACTIVE_PROCESS` + `KILL_ON_JOB_CLOSE`) |
+
+### Auto-Wrap Existing MCP Configs (`cage wrap-mcp`)
+
+Wrap every `stdio` server in `.mcp.json`, `.cursor/mcp.json`, or `claude_desktop_config.json` in one command (skips remote HTTP servers and is 100% idempotent):
+
+```sh
+# Preview changes without touching the file
+cage wrap-mcp .mcp.json
+
+# Wrap all stdio MCP servers in place with --preset mcp-stdio
+cage wrap-mcp .mcp.json --write
+
+# Revert cleanly back to unwrapped commands
+cage wrap-mcp .mcp.json --unwrap --write
+```
 
 ### Build from source
 
@@ -107,6 +129,7 @@ cage --config ./cage.toml -- uvx mcp-server-git
 
 ```text
 cage [OPTIONS] -- <CMD> [ARGS...]
+cage wrap-mcp <CONFIG_JSON> [--preset mcp-stdio] [--net <POLICY>] [--write] [--unwrap]
 cage init [--force]
 cage doctor
 ```
