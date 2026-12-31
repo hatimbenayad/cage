@@ -93,6 +93,14 @@ fn decompose_single(
         return;
     };
     for entry in entries.flatten() {
+        // Never emit symlinks as Landlock PathBeneath rules: opening a symlink
+        // target would grant kernel access to files outside the allowed root!
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let child = entry.path();
         if is_denied(&child, denied_paths, block_env_files) {
             continue;
